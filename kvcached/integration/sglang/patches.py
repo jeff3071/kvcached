@@ -72,6 +72,11 @@ _INTERLEAVED_PD_LAYOUT_ERROR = (
     "regions, so PD transfer cannot register it. Use the per-layer layout "
     "(KVCACHED_CONTIGUOUS_LAYOUT=false) or disable kvcached "
     "(ENABLE_KVCACHED=false) for disaggregation.")
+_PACKED_MAMBA_PD_LAYOUT_ERROR = (
+    "kvcached packs each slot's Mamba conv and temporal state into one "
+    "cell, so PD transfer cannot address a slot as ptr + slot * item_len. "
+    "Disable kvcached (ENABLE_KVCACHED=false) for disaggregation of hybrid "
+    "linear-attention models.")
 
 # Version ranges for SGLang support
 # All supported versions. Autopatch leaves any other SGLang unpatched, so
@@ -2863,7 +2868,31 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                                     layer_id,
                                 )
 
+                def _transfer_state_views(self):
+                    # The per-layer conv/temporal views PD transfer
+                    # registers.  Pre-0.5.20 SGLang has no native transfer
+                    # iterator, so the contiguous layout reads the
+                    # (layers, slots, *) tensors directly.
+                    if self._is_contiguous:
+                        cache = self.mamba_cache
+                        return [
+                            t[i] for t in (*cache.conv, cache.temporal)
+                            if t.numel() > 0 for i in range(t.shape[0])
+                        ]
+                    return [
+                        t for _, t, _, _ in self._iter_transfer_state_entries()
+                    ]
+
                 def get_contiguous_buf_infos(self):
+                    # PD transfer addresses slot s of each state view as
+                    # ptr + s * item_len.  Both kvcached layouts pack every
+                    # slot's conv and temporal state into one cell (and the
+                    # contiguous layout also interleaves layers), so the
+                    # slot pitch is the cell, not item_len.
+                    if not all(t.is_contiguous()
+                               for t in self._transfer_state_views()):
+                        raise NotImplementedError(
+                            _PACKED_MAMBA_PD_LAYOUT_ERROR)
                     if self._is_contiguous:
                         if hasattr(MambaPool, "get_contiguous_buf_infos"):
                             return super().get_contiguous_buf_infos()

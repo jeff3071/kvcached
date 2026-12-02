@@ -477,6 +477,44 @@ class _Native0520MambaPool:
         return subdims_per_tensor
 
 
+def _packed_mamba_states(num_slots, num_layers, conv_shapes, temporal_shape,
+                         contiguous):
+    """float32 state views packed like interfaces.alloc_mamba_states: each
+    slot's conv and temporal state share one cell, and the contiguous
+    layout orders the bytes [slot][layer][cell]."""
+    state_shapes = [*conv_shapes, temporal_shape]
+    sizes = [math.prod(s) for s in state_shapes]
+    offsets = [sum(sizes[:i]) for i in range(len(sizes))]
+    cell = sum(sizes)
+
+    def inner_strides(shape):
+        return [math.prod(shape[i + 1:]) for i in range(len(shape))]
+
+    def views(backing, layer_stride, slot_stride, layer_offset):
+        out = []
+        for shape, offset in zip(state_shapes, offsets):
+            size = (num_slots, *shape)
+            stride = [slot_stride, *inner_strides(shape)]
+            if layer_stride is not None:
+                size = (num_layers, *size)
+                stride = [layer_stride, *stride]
+            out.append(torch.as_strided(backing, size, stride,
+                                        layer_offset + offset))
+        return out[:-1], out[-1]
+
+    if contiguous:
+        backing = torch.full((num_slots * num_layers * cell,), 7.0)
+        return views(backing, cell, num_layers * cell, 0)
+    per_layer = [
+        views(torch.full((num_slots * cell,), 7.0), None, cell, 0)
+        for _ in range(num_layers)
+    ]
+    conv = [[layer[0][i] for layer in per_layer]
+            for i in range(len(conv_shapes))]
+    temporal = [layer[1] for layer in per_layer]
+    return conv, temporal
+
+
 @pytest.fixture
 def elastic_state_pool_factory(monkeypatch):
     """ElasticMambaPool built through the real constructor on CPU torch
@@ -489,7 +527,7 @@ def elastic_state_pool_factory(monkeypatch):
         lambda device: True,
     )
 
-    def factory(*, contiguous):
+    def factory(*, contiguous, packed=False):
         kvi: Any = types.ModuleType("kvcached.integration.sglang.interfaces")
         kvi.init_kvcached = lambda **kwargs: None
 
@@ -497,7 +535,11 @@ def elastic_state_pool_factory(monkeypatch):
                                device, group_id):
             conv_shapes = [tuple(s) for s in cache_params.shape.conv]
             temporal_shape = tuple(cache_params.shape.temporal)
-            if contiguous:
+            if packed:
+                conv, temporal = _packed_mamba_states(
+                    num_slots, num_mamba_layers, conv_shapes,
+                    temporal_shape, contiguous)
+            elif contiguous:
                 conv = [
                     torch.full((num_mamba_layers, num_slots) + s, 7.0)
                     for s in conv_shapes
@@ -609,3 +651,18 @@ def test_transfer_iterator_orders_like_buf_infos(elastic_state_pool_factory,
     assert [f for f, _, _, _ in entries] == [
         "conv", "conv", "temporal", "temporal"
     ]
+
+
+@pytest.mark.parametrize("contiguous", [True, False])
+def test_packed_state_buf_infos_refused(elastic_state_pool_factory,
+                                        contiguous):
+    """PD transfer reads slot s at ptr + s * item_len.  kvcached packs each
+    slot's conv and temporal state into one cell in both layouts, so the
+    slot pitch is the cell and the buf infos must be refused."""
+    pool = elastic_state_pool_factory(contiguous=contiguous, packed=True)
+
+    view = pool._transfer_state_views()[0]
+    assert view[1].data_ptr() != view.data_ptr() + view[0].nbytes
+    with pytest.raises(NotImplementedError,
+                       match="packs each slot's Mamba"):
+        pool.get_contiguous_buf_infos()
